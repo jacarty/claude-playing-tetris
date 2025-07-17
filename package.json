@@ -1,0 +1,25 @@
+{
+  "name": "claude-tetris",
+  "version": "1.4.0",
+  "description": "Claude Playing Tetris",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start-ai": "node tetris-ai.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jacarty/claude-playing-tetris.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/jacarty/claude-playing-tetris/issues"
+  },
+  "homepage": "https://github.com/jacarty/claude-playing-tetris#readme",
+  "dependencies": {
+    "@playwright/test": "^1.53.2",
+    "playwright": "^1.53.2"
+  }
+}

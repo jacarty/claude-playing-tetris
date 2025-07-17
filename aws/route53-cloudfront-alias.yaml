@@ -1,0 +1,31 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Route53 Alias Record for CloudFront Distribution'
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: 'The domain name (e.g., tetris.example.com)'
+  
+  HostedZoneId:
+    Type: String
+    Description: 'The Route53 Hosted Zone ID'
+  
+  CloudFrontDomainName:
+    Type: String
+    Description: 'CloudFront distribution domain name'
+
+Resources:
+  CloudFrontAliasRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !Ref CloudFrontDomainName
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront hosted zone ID (global)
+
+Outputs:
+  RecordName:
+    Description: 'DNS record name'
+    Value: !Ref CloudFrontAliasRecord

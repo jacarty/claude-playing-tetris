@@ -1,0 +1,102 @@
+name: AWS - Tetris Delete
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write # Required for OIDC authentication
+  contents: read # Read permission for the repository
+
+env:
+  # AWS General
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+  # Stack Names
+  DYNAMODB_STACK_NAME: my-tetris-dynamodb-build
+  LAMBDA_SUBMIT_STACK_NAME: my-tetris-lambda-submit-build
+  LAMBDA_LEADERBOARD_STACK_NAME: my-tetris-lambda-leaderboard-build
+  IAM_STACK_NAME: my-tetris-iam-build
+  API_GATEWAY_STACK_NAME: my-tetris-api-gateway-build
+  API_ACM_STACK_NAME: my-tetris-api-acm-build
+  WEB_ACM_STACK_NAME: my-tetris-web-acm-build
+  ROUTE53_API_STACK_NAME: my-tetris-route53-api-build
+  ROUTE53_WEB_STACK_NAME: my-tetris-route53-web-build
+  ROUTE53_CLOUDFRONT_STACK_NAME: my-tetris-route53-cloudfront-build
+  CLOUDFRONT_STACK_NAME: my-tetris-cloudfront-build
+  # Service Names
+  SUBMIT_FUNCTION_NAME: tetris-submit-score-prod
+  LEADERBOARD_FUNCTION_NAME: tetris-get-leaderboard-prod
+  # Domain Configuration
+  API_DOMAIN: ${{ vars.API_DOMAIN }}
+  ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN }}
+  APP_DOMAIN: ${{ vars.APP_DOMAIN }}
+  # S3 Variables
+  S3_STACK_NAME: my-s3-build
+  S3_BUCKET_NAME: ${{ vars.BUCKET_NAME }}
+  S3_PUBLIC_ACCESS: true # true or false
+
+jobs:
+  Delete-App:
+    runs-on: ubuntu-latest
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+                      
+      # Step 3: Deploy IAM Roles Stack
+      - name: Deploy IAM Roles CloudFormation Stack
+        run: |
+
+          STACKS=("${{ env.DYNAMODB_STACK_NAME }}" \
+                "${{ env.LAMBDA_SUBMIT_STACK_NAME }}" \
+                "${{ env.LAMBDA_LEADERBOARD_STACK_NAME }}" \
+                "${{ env.IAM_STACK_NAME }}" \
+                "${{ env.API_GATEWAY_STACK_NAME }}" \
+                "${{ env.API_ACM_STACK_NAME }}" \
+                "${{ env.WEB_ACM_STACK_NAME }}" \
+                "${{ env.ROUTE53_API_STACK_NAME }}" \
+                "${{ env.ROUTE53_WEB_STACK_NAME }}" \
+                "${{ env.ROUTE53_CLOUDFRONT_STACK_NAME }}" \
+                "${{ env.CLOUDFRONT_STACK_NAME }}")
+
+          for STACK in "${STACKS[@]}"; do
+            echo "Checking if stack $STACK exists..."
+            if aws cloudformation describe-stacks --stack-name "$STACK" &>/dev/null; then
+              echo "Stack $STACK exists, deleting it..."
+              aws cloudformation delete-stack --stack-name "$STACK"
+              echo "Deletion initiated for stack $STACK"
+            else
+              echo "Stack $STACK does not exist, skipping deletion"
+            fi
+          done 
+
+      # Step 4: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+  
+        # Step 5: Deploy IAM Roles Stack
+      - name: Deploy IAM Roles CloudFormation Stack
+        run: |
+
+          STACKS=("${{ env.ROUTE53_WEB_STACK_NAME }}")
+
+          for STACK in "${STACKS[@]}"; do
+            echo "Checking if stack $STACK exists..."
+            if aws cloudformation describe-stacks --stack-name "$STACK" &>/dev/null; then
+              echo "Stack $STACK exists, deleting it..."
+              aws cloudformation delete-stack --stack-name "$STACK"
+              echo "Deletion initiated for stack $STACK"
+            else
+              echo "Stack $STACK does not exist, skipping deletion"
+            fi
+          done 

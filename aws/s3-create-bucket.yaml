@@ -1,0 +1,189 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFormation template for S3 bucket with configurable public access, encryption, and CloudFront Origin Access Control'
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Name for the S3 bucket
+  
+  AllowPublicAccess:
+    Type: String
+    Description: Whether to allow public read access to the bucket
+    Default: false
+    AllowedValues:
+      - true
+      - false
+
+  CreateOriginAccessControl:
+    Type: String
+    Default: 'false'
+    AllowedValues: 
+      - 'true'
+      - 'false'
+    Description: Whether to create Origin Access Control for CloudFront
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+
+  Region:
+    Type: String
+    Description: AWS Region for the S3 bucket
+
+  Owner:
+    Type: String
+    Default: james
+    Description: Resource Owner name
+  
+  Application:
+    Type: String
+    Default: tetris
+    Description: Application name
+
+Conditions:
+  IsPublicAccess: !Equals 
+    - !Ref AllowPublicAccess
+    - 'true'
+  
+  CreateOAC: !Equals
+    - !Ref CreateOriginAccessControl
+    - 'true'
+
+Resources:
+  S3Bucket:
+    Type: 'AWS::S3::Bucket'
+    Properties:
+      BucketName: !Ref BucketName
+      PublicAccessBlockConfiguration: 
+        !If 
+          - IsPublicAccess
+          - {
+              BlockPublicAcls: false,
+              BlockPublicPolicy: false,
+              IgnorePublicAcls: false,
+              RestrictPublicBuckets: false
+            }
+          - {
+              BlockPublicAcls: true,
+              BlockPublicPolicy: true,
+              IgnorePublicAcls: true,
+              RestrictPublicBuckets: true
+            }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      WebsiteConfiguration:
+        !If
+          - IsPublicAccess
+          - IndexDocument: index.html
+            ErrorDocument: error.html
+          - !Ref 'AWS::NoValue'
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-Bucket
+        - Key: Environment
+          Value: !Sub ${Environment}
+        - Key: Owner
+          Value: !Sub ${Owner}
+        - Key: Application
+          Value: !Sub ${Application}
+
+  # Public bucket policy (only when public access is enabled)
+  PublicBucketPolicy:
+    Type: 'AWS::S3::BucketPolicy'
+    Condition: IsPublicAccess
+    Properties:
+      Bucket: !Ref S3Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${S3Bucket}/*'
+
+  # Origin Access Control for CloudFront (only when OAC is enabled)
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: CreateOAC
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${BucketName}-OAC'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # CloudFront bucket policy (only when OAC is enabled)
+  CloudFrontBucketPolicy:
+    Type: 'AWS::S3::BucketPolicy'
+    Condition: CreateOAC
+    Properties:
+      Bucket: !Ref S3Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: 's3:GetObject'
+            Resource: !Sub 'arn:aws:s3:::${S3Bucket}/*'
+            # Note: The Condition with SourceArn will be added by CloudFront automatically
+            # when the distribution is created with this OAC
+
+Outputs:
+  BucketName:
+    Description: Name of the created S3 bucket
+    Value: !Ref S3Bucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketName'
+      
+  BucketARN:
+    Description: ARN of the created S3 bucket
+    Value: !GetAtt S3Bucket.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketARN'
+      
+  BucketDomainName:
+    Description: Domain name of the created S3 bucket
+    Value: !GetAtt S3Bucket.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketDomainName'
+      
+  BucketRegion:
+    Description: Region where the bucket was created
+    Value: !Ref Region
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketRegion'
+      
+  BucketWebsiteURL:
+    Condition: IsPublicAccess
+    Description: Website endpoint URL of the S3 bucket (only available for public buckets)
+    Value: !GetAtt S3Bucket.WebsiteURL
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketWebsiteURL'
+      
+  OriginAccessControlId:
+    Condition: CreateOAC
+    Description: Origin Access Control ID for CloudFront
+    Value: !Ref OriginAccessControl
+    Export:
+      Name: !Sub '${AWS::StackName}-OriginAccessControlId'
+      
+  BucketConfiguration:
+    Description: Configuration mode of the bucket
+    Value: !If
+      - IsPublicAccess
+      - 'Public Website'
+      - !If
+        - CreateOAC
+        - 'Private with CloudFront OAC'
+        - 'Private'
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketConfiguration'

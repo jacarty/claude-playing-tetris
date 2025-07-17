@@ -1,0 +1,46 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris API - ACM Certificate for Custom Domain'
+
+Parameters:
+  ApiDomainName:
+    Type: String
+    Description: 'The API domain name (e.g., api.example.com)'
+    
+  HostedZoneId:
+    Type: String
+    Description: 'The Route53 Hosted Zone ID where the domain is managed'
+  
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+
+Resources:
+  ApiCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref ApiDomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref ApiDomainName
+          HostedZoneId: !Ref HostedZoneId
+      Tags:
+        - Key: Name
+          Value: !Sub 'tetris-api-certificate-${Environment}'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: TetrisGame
+
+Outputs:
+  CertificateArn:
+    Description: 'ARN of the API certificate'
+    Value: !Ref ApiCertificate
+    Export:
+      Name: !Sub '${AWS::StackName}-CertificateArn'
+  
+  ApiDomainName:
+    Description: 'API domain name'
+    Value: !Ref ApiDomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiDomainName'

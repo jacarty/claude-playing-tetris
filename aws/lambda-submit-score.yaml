@@ -1,0 +1,276 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris Game - Submit Score Lambda Function'
+
+Parameters:
+  FunctionName:
+    Type: String
+    Description: Name of the Lambda function
+  
+  LambdaRoleArn:
+    Type: String
+    Description: ARN of the Lambda execution role
+  
+  ScoresTable:
+    Type: String
+    Description: Name of the DynamoDB Scores table
+  
+  LeaderboardTable:
+    Type: String
+    Description: Name of the DynamoDB Leaderboard table
+  
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+  
+  Owner:
+    Type: String
+    Default: james
+    Description: Resource Owner name
+
+Resources:
+  SubmitScoreFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !Ref LambdaRoleArn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          SCORES_TABLE: !Ref ScoresTable
+          LEADERBOARD_TABLE: !Ref LeaderboardTable
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          const crypto = require('crypto');
+          // Use AWS SDK v3 modules (included in Node.js 20.x runtime)
+          const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+          const { DynamoDBDocumentClient, PutCommand, QueryCommand, DeleteCommand } = require('@aws-sdk/lib-dynamodb');
+
+          // Create DynamoDB client
+          const client = new DynamoDBClient({});
+          const dynamodb = DynamoDBDocumentClient.from(client);
+
+          // Environment variables
+          const SCORES_TABLE = process.env.SCORES_TABLE || 'TetrisScores';
+          const LEADERBOARD_TABLE = process.env.LEADERBOARD_TABLE || 'TetrisLeaderboard';
+
+          // CORS headers for browser compatibility
+          const corsHeaders = {
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Headers': 'Content-Type',
+              'Access-Control-Allow-Methods': 'OPTIONS,POST'
+          };
+
+          exports.handler = async (event) => {
+              console.log('Event received:', JSON.stringify(event, null, 2));
+              
+              // Handle preflight requests
+              if (event.httpMethod === 'OPTIONS') {
+                  return {
+                      statusCode: 200,
+                      headers: corsHeaders,
+                      body: ''
+                  };
+              }
+              
+              try {
+                  // Parse request body
+                  const body = JSON.parse(event.body);
+                  
+                  // Validate input
+                  const { playerName, score, level, lines } = body;
+                  
+                  if (!playerName || typeof playerName !== 'string' || playerName.trim().length === 0) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Player name is required' })
+                      };
+                  }
+                  
+                  if (typeof score !== 'number' || score < 0) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Valid score is required' })
+                      };
+                  }
+                  
+                  if (typeof level !== 'number' || level < 0) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Valid level (0-99) is required' })
+                      };
+                  }
+                  
+                  if (typeof lines !== 'number' || lines < 0) {
+                      return {
+                          statusCode: 400,
+                          headers: corsHeaders,
+                          body: JSON.stringify({ error: 'Valid lines count is required' })
+                      };
+                  }
+                  
+                  // Sanitize player name (max 20 chars, no special characters)
+                  const sanitizedName = playerName.trim().substring(0, 20).replace(/[^a-zA-Z0-9\s]/g, '');
+                  
+                  // Create score entry with crypto.randomUUID()
+                  const scoreId = crypto.randomUUID();
+                  const timestamp = new Date().toISOString();
+                  
+                  const scoreEntry = {
+                      scoreId,
+                      playerName: sanitizedName,
+                      score,
+                      level,
+                      lines,
+                      timestamp,
+                      ttl: Math.floor(Date.now() / 1000) + (90 * 24 * 60 * 60) // 90 days TTL
+                  };
+                  
+                  // Store in scores table (for history/analytics)
+                  const putCommand = new PutCommand({
+                      TableName: SCORES_TABLE,
+                      Item: scoreEntry
+                  });
+                  await dynamodb.send(putCommand);
+                  
+                  console.log('Score saved to history:', scoreId);
+                  
+                  // Check if this score makes it to the leaderboard
+                  const queryCommand = new QueryCommand({
+                      TableName: LEADERBOARD_TABLE,
+                      KeyConditionExpression: 'pk = :pk',
+                      ExpressionAttributeValues: {
+                          ':pk': 'GLOBAL_LEADERBOARD'
+                      },
+                      ScanIndexForward: false, // Sort descending by score
+                      Limit: 10
+                  });
+                  
+                  const leaderboardResponse = await dynamodb.send(queryCommand);
+                  const currentLeaderboard = leaderboardResponse.Items || [];
+                  
+                  // Check if score qualifies for leaderboard
+                  const qualifiesForLeaderboard = currentLeaderboard.length < 10 || 
+                      score > (currentLeaderboard[currentLeaderboard.length - 1]?.score || 0);
+                  
+                  if (qualifiesForLeaderboard) {
+                      // Add to leaderboard
+                      const leaderboardPutCommand = new PutCommand({
+                          TableName: LEADERBOARD_TABLE,
+                          Item: {
+                              pk: 'GLOBAL_LEADERBOARD',
+                              sk: score, // Use score as sort key for automatic ordering
+                              scoreId,
+                              playerName: sanitizedName,
+                              score,
+                              level,
+                              lines,
+                              timestamp
+                          }
+                      });
+                      await dynamodb.send(leaderboardPutCommand);
+                      
+                      console.log('Score added to leaderboard');
+                      
+                      // Remove scores beyond top 10
+                      if (currentLeaderboard.length >= 10) {
+                          const removeQuery = new QueryCommand({
+                              TableName: LEADERBOARD_TABLE,
+                              KeyConditionExpression: 'pk = :pk',
+                              ExpressionAttributeValues: {
+                                  ':pk': 'GLOBAL_LEADERBOARD'
+                              },
+                              ScanIndexForward: true, // Sort ascending to get lowest scores
+                              Limit: currentLeaderboard.length - 9
+                          });
+                          
+                          const scoresToRemove = await dynamodb.send(removeQuery);
+                          
+                          // Delete excess entries
+                          for (const item of scoresToRemove.Items || []) {
+                              const deleteCommand = new DeleteCommand({
+                                  TableName: LEADERBOARD_TABLE,
+                                  Key: {
+                                      pk: item.pk,
+                                      sk: item.sk
+                                  }
+                              });
+                              await dynamodb.send(deleteCommand);
+                          }
+                      }
+                  }
+                  
+                  // Return success response
+                  return {
+                      statusCode: 200,
+                      headers: {
+                          ...corsHeaders,
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({
+                          success: true,
+                          scoreId,
+                          madeLeaderboard: qualifiesForLeaderboard,
+                          message: qualifiesForLeaderboard ? 
+                              'Congratulations! You made the leaderboard!' : 
+                              'Score saved successfully'
+                      })
+                  };
+                  
+              } catch (error) {
+                  console.error('Error processing score submission:', error);
+                  
+                  return {
+                      statusCode: 500,
+                      headers: {
+                          ...corsHeaders,
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({
+                          success: false,
+                          error: 'Failed to save score',
+                          message: error.message
+                      })
+                  };
+              }
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Application
+          Value: TetrisGame
+        - Key: Function
+          Value: SubmitScore
+  
+  # CloudWatch Log Group
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${FunctionName}'
+      RetentionInDays: 7
+
+Outputs:
+  FunctionArn:
+    Description: ARN of the Submit Score Lambda function
+    Value: !GetAtt SubmitScoreFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionArn'
+  
+  FunctionName:
+    Description: Name of the Submit Score Lambda function
+    Value: !Ref SubmitScoreFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionName'

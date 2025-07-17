@@ -1,0 +1,94 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFront distribution for Tetris website'
+
+Parameters:
+  BucketName:
+    Type: String
+    Description: Name of the S3 bucket
+  
+  WebDomainName:
+    Type: String
+    Description: 'The website domain name (e.g., tetris.example.com)'
+  
+  CertificateArn:
+    Type: String
+    Description: 'ACM certificate ARN (from us-east-1)'
+  
+  OriginAccessControlId:
+    Type: String
+    Description: 'Origin Access Control ID'
+  
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+
+Resources:
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Aliases:
+          - !Ref WebDomainName
+        Origins:
+          - Id: S3Origin
+            DomainName: !Sub '${BucketName}.s3.${AWS::Region}.amazonaws.com'
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+            OriginAccessControlId: !Ref OriginAccessControlId
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingOptimized
+        DefaultRootObject: index.html
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 300
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 300
+        ViewerCertificate:
+          AcmCertificateArn: !Ref CertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        Enabled: true
+        HttpVersion: http2
+        PriceClass: PriceClass_100
+      # Tags go here at the top level, NOT inside DistributionConfig
+      Tags:
+        - Key: Name
+          Value: !Sub 'tetris-cloudfront-${Environment}'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: TetrisGame
+
+Outputs:
+  CloudFrontDomainName:
+    Description: CloudFront distribution domain name
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDomainName'
+  
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub '${AWS::StackName}-CloudFrontDistributionId'
+  
+  WebsiteURL:
+    Description: Website URL via CloudFront
+    Value: !Sub 'https://${WebDomainName}'
+    Export:
+      Name: !Sub '${AWS::StackName}-WebsiteURL'

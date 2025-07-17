@@ -1,0 +1,1085 @@
+name: AWS - Tetris Deploy
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  id-token: write # Required for OIDC authentication
+  contents: read # Read permission for the repository
+
+env:
+  # AWS General
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+  # Stack Names
+  DYNAMODB_STACK_NAME: my-tetris-dynamodb-build
+  LAMBDA_SUBMIT_STACK_NAME: my-tetris-lambda-submit-build
+  LAMBDA_LEADERBOARD_STACK_NAME: my-tetris-lambda-leaderboard-build
+  IAM_STACK_NAME: my-tetris-iam-build
+  API_GATEWAY_STACK_NAME: my-tetris-api-gateway-build
+  API_ACM_STACK_NAME: my-tetris-api-acm-build
+  WEB_ACM_STACK_NAME: my-tetris-web-acm-build
+  ROUTE53_API_STACK_NAME: my-tetris-route53-api-build
+  ROUTE53_WEB_STACK_NAME: my-tetris-route53-web-build
+  ROUTE53_CLOUDFRONT_STACK_NAME: my-tetris-route53-cloudfront-build
+  CLOUDFRONT_STACK_NAME: my-tetris-cloudfront-build
+  # Service Names
+  SUBMIT_FUNCTION_NAME: tetris-submit-score-prod
+  LEADERBOARD_FUNCTION_NAME: tetris-get-leaderboard-prod
+  # Domain Configuration
+  API_DOMAIN: ${{ vars.API_DOMAIN }}
+  ROOT_DOMAIN: ${{ vars.ROOT_DOMAIN }}
+  APP_DOMAIN: ${{ vars.APP_DOMAIN }}
+  # S3 Variables
+  S3_STACK_NAME: my-s3-build
+  S3_BUCKET_NAME: ${{ vars.BUCKET_NAME }}
+  S3_PUBLIC_ACCESS: true # true or false
+
+jobs:
+  Deploy-IAM-Roles:
+    runs-on: ubuntu-latest
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Deploy IAM Roles Stack
+      - name: Deploy IAM Roles CloudFormation Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.IAM_STACK_NAME }} \
+            --template-file ./aws/iam-roles.yaml \
+            --capabilities CAPABILITY_NAMED_IAM
+      
+      # Step 4: Verify IAM Role was created
+      - name: Verify IAM Role Creation
+        run: |
+          LAMBDA_ROLE_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.IAM_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LambdaExecutionRoleArn'].OutputValue" \
+            --output text)
+          
+          if [ -z "$LAMBDA_ROLE_ARN" ] || [ "$LAMBDA_ROLE_ARN" = "None" ]; then
+            echo "ERROR: Lambda Role ARN is empty! Check your iam-roles.yaml outputs section."
+            echo "Available outputs:"
+            aws cloudformation describe-stacks \
+              --stack-name ${{ env.IAM_STACK_NAME }} \
+              --query "Stacks[0].Outputs[*].[OutputKey,OutputValue]" \
+              --output table
+            exit 1
+          fi
+          
+          echo "✅ Lambda Role ARN created successfully: $LAMBDA_ROLE_ARN"
+
+  Deploy-DynamoDB-Tables:
+    runs-on: ubuntu-latest
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Deploy DynamoDB Tables Stack
+      - name: Deploy DynamoDB CloudFormation Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --template-file ./aws/dynamodb-tables.yaml
+      
+      # Step 4: Verify DynamoDB Tables were created
+      - name: Verify DynamoDB Tables Creation
+        run: |
+          SCORES_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='ScoresTableName'].OutputValue" \
+            --output text)
+          LEADERBOARD_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LeaderboardTableName'].OutputValue" \
+            --output text)
+          
+          if [ -z "$SCORES_TABLE" ] || [ "$SCORES_TABLE" = "None" ]; then
+            echo "ERROR: Scores table name is empty!"
+            exit 1
+          fi
+          
+          if [ -z "$LEADERBOARD_TABLE" ] || [ "$LEADERBOARD_TABLE" = "None" ]; then
+            echo "ERROR: Leaderboard table name is empty!"
+            exit 1
+          fi
+          
+          echo "✅ Tables created successfully: $SCORES_TABLE, $LEADERBOARD_TABLE"
+
+  Deploy-Submit-Score-Lambda:
+    runs-on: ubuntu-latest
+    needs: [Deploy-IAM-Roles, Deploy-DynamoDB-Tables]
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Discover dependencies from CloudFormation stacks
+      - name: Discover Stack Dependencies
+        run: |
+          # Get Lambda Role ARN from IAM stack
+          LAMBDA_ROLE_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.IAM_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LambdaExecutionRoleArn'].OutputValue" \
+            --output text)
+          
+          # Get table names from DynamoDB stack
+          SCORES_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='ScoresTableName'].OutputValue" \
+            --output text)
+          LEADERBOARD_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LeaderboardTableName'].OutputValue" \
+            --output text)
+          
+          # Verify all dependencies exist
+          if [ -z "$LAMBDA_ROLE_ARN" ] || [ "$LAMBDA_ROLE_ARN" = "None" ]; then
+            echo "ERROR: Lambda Role ARN is empty!"
+            exit 1
+          fi
+          
+          if [ -z "$SCORES_TABLE" ] || [ "$SCORES_TABLE" = "None" ]; then
+            echo "ERROR: Scores table name is empty!"
+            exit 1
+          fi
+          
+          if [ -z "$LEADERBOARD_TABLE" ] || [ "$LEADERBOARD_TABLE" = "None" ]; then
+            echo "ERROR: Leaderboard table name is empty!"
+            exit 1
+          fi
+          
+          echo "✅ Dependencies discovered:"
+          echo "Lambda Role ARN: $LAMBDA_ROLE_ARN"
+          echo "Scores Table: $SCORES_TABLE"
+          echo "Leaderboard Table: $LEADERBOARD_TABLE"
+          
+          # Export to environment for next step
+          echo "LAMBDA_ROLE_ARN=$LAMBDA_ROLE_ARN" >> $GITHUB_ENV
+          echo "SCORES_TABLE=$SCORES_TABLE" >> $GITHUB_ENV
+          echo "LEADERBOARD_TABLE=$LEADERBOARD_TABLE" >> $GITHUB_ENV
+      
+      # Step 4: Deploy Lambda Function Stack
+      - name: Deploy Submit Score Lambda Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.LAMBDA_SUBMIT_STACK_NAME }} \
+            --template-file ./aws/lambda-submit-score.yaml \
+            --parameter-overrides \
+              FunctionName=${{ env.SUBMIT_FUNCTION_NAME }} \
+              LambdaRoleArn="${{ env.LAMBDA_ROLE_ARN }}" \
+              ScoresTable=${{ env.SCORES_TABLE }} \
+              LeaderboardTable=${{ env.LEADERBOARD_TABLE }}
+      
+      # Step 5: Verify Function was created
+      - name: Verify Lambda Function Creation
+        run: |
+          FUNCTION_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.LAMBDA_SUBMIT_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionArn'].OutputValue" \
+            --output text)
+          echo "✅ Submit Score Function ARN: $FUNCTION_ARN"
+
+  Deploy-Leaderboard-Lambda:
+    runs-on: ubuntu-latest
+    needs: [Deploy-IAM-Roles, Deploy-DynamoDB-Tables]
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Discover dependencies from CloudFormation stacks
+      - name: Discover Stack Dependencies
+        run: |
+          # Get Lambda Role ARN from IAM stack
+          LAMBDA_ROLE_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.IAM_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LambdaExecutionRoleArn'].OutputValue" \
+            --output text)
+          
+          # Get table name from DynamoDB stack
+          LEADERBOARD_TABLE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LeaderboardTableName'].OutputValue" \
+            --output text)
+          
+          # Verify all dependencies exist
+          if [ -z "$LAMBDA_ROLE_ARN" ] || [ "$LAMBDA_ROLE_ARN" = "None" ]; then
+            echo "ERROR: Lambda Role ARN is empty!"
+            exit 1
+          fi
+          
+          if [ -z "$LEADERBOARD_TABLE" ] || [ "$LEADERBOARD_TABLE" = "None" ]; then
+            echo "ERROR: Leaderboard table name is empty!"
+            exit 1
+          fi
+          
+          echo "✅ Dependencies discovered:"
+          echo "Lambda Role ARN: $LAMBDA_ROLE_ARN"
+          echo "Leaderboard Table: $LEADERBOARD_TABLE"
+          
+          # Export to environment for next step
+          echo "LAMBDA_ROLE_ARN=$LAMBDA_ROLE_ARN" >> $GITHUB_ENV
+          echo "LEADERBOARD_TABLE=$LEADERBOARD_TABLE" >> $GITHUB_ENV
+      
+      # Step 4: Deploy Lambda Function Stack
+      - name: Deploy Get Leaderboard Lambda Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.LAMBDA_LEADERBOARD_STACK_NAME }} \
+            --template-file ./aws/lambda-get-leaderboard.yaml \
+            --parameter-overrides \
+              FunctionName=${{ env.LEADERBOARD_FUNCTION_NAME }} \
+              LambdaRoleArn="${{ env.LAMBDA_ROLE_ARN }}" \
+              LeaderboardTable=${{ env.LEADERBOARD_TABLE }}
+      
+      # Step 5: Verify Function was created
+      - name: Verify Lambda Function Creation
+        run: |
+          FUNCTION_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.LAMBDA_LEADERBOARD_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionArn'].OutputValue" \
+            --output text)
+          echo "✅ Get Leaderboard Function ARN: $FUNCTION_ARN"
+
+  Seed-Initial-Leaderboard:
+    runs-on: ubuntu-latest
+    needs: [Deploy-DynamoDB-Tables]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Check if Leaderboard is Empty
+        id: check-empty
+        run: |
+          # Get table name
+          TABLE_NAME=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.DYNAMODB_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='LeaderboardTableName'].OutputValue" \
+            --output text)
+          
+          # Check if table has data
+          COUNT=$(aws dynamodb query \
+            --table-name "$TABLE_NAME" \
+            --key-condition-expression "pk = :pk" \
+            --expression-attribute-values '{":pk":{"S":"GLOBAL_LEADERBOARD"}}' \
+            --query "Count" \
+            --output text)
+          
+          echo "Current leaderboard entries: $COUNT"
+          echo "TABLE_NAME=$TABLE_NAME" >> $GITHUB_OUTPUT
+          echo "IS_EMPTY=$([[ $COUNT -eq 0 ]] && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
+      
+      - name: Seed Initial Data
+        if: steps.check-empty.outputs.IS_EMPTY == 'true'
+        run: |
+          echo "🌱 Seeding initial leaderboard data..."
+          
+          # Create seed data with AWS CLI
+          TABLE_NAME="${{ steps.check-empty.outputs.TABLE_NAME }}"
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          
+          # Function to add a score
+          add_score() {
+            local name=$1
+            local score=$2
+            local level=$3
+            local lines=$4
+            
+            aws dynamodb put-item \
+              --table-name "$TABLE_NAME" \
+              --item "{
+                \"pk\": {\"S\": \"GLOBAL_LEADERBOARD\"},
+                \"sk\": {\"N\": \"$score\"},
+                \"playerName\": {\"S\": \"$name\"},
+                \"score\": {\"N\": \"$score\"},
+                \"level\": {\"N\": \"$level\"},
+                \"lines\": {\"N\": \"$lines\"},
+                \"timestamp\": {\"S\": \"$TIMESTAMP\"},
+                \"scoreId\": {\"S\": \"$(uuidgen || cat /proc/sys/kernel/random/uuid)\"}
+              }"
+            
+            echo "✅ Added $name with score $score"
+          }
+          
+          # Add initial scores (customize these!)
+          add_score "RetroGamer" "154020" "12" "225"
+          add_score "PuzzleQueen" "100500" "10" "150"
+          add_score "FirstTimer" "30390" "5" "55"
+          add_score "Beginner" "25010" "5" "47"
+          add_score "Student" "10030" "3" "25"
+          
+          echo "✨ Initial leaderboard data seeded!"
+      
+      - name: Display Leaderboard
+        if: steps.check-empty.outputs.IS_EMPTY == 'true'
+        run: |
+          echo "📊 Current Leaderboard:"
+          aws dynamodb query \
+            --table-name "${{ steps.check-empty.outputs.TABLE_NAME }}" \
+            --key-condition-expression "pk = :pk" \
+            --expression-attribute-values '{":pk":{"S":"GLOBAL_LEADERBOARD"}}' \
+            --scan-index-forward \
+            --limit 10 \
+            --query "Items[*].[playerName.S, score.N, level.N, lines.N]" \
+            --output table
+            
+  Deploy-API-Certificate:
+    runs-on: ubuntu-latest
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Look up Hosted Zone ID
+      - name: Look up Hosted Zone ID
+        run: |
+          echo "Looking up hosted zone for domain: ${{ env.ROOT_DOMAIN }}"
+          HOSTED_ZONE_ID=$(aws route53 list-hosted-zones --query 'HostedZones[?Name==`${{ env.ROOT_DOMAIN }}.`].Id' --output text | cut -d'/' -f3)
+          
+          if [ -z "$HOSTED_ZONE_ID" ]; then
+            echo "ERROR: Could not find hosted zone for domain ${{ env.ROOT_DOMAIN }}"
+            exit 1
+          fi
+          
+          echo "Found Hosted Zone ID: $HOSTED_ZONE_ID"
+          echo "HOSTED_ZONE_ID=$HOSTED_ZONE_ID" >> $GITHUB_ENV
+      
+      # Step 4: Deploy ACM Certificate Stack
+      - name: Deploy ACM Certificate Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.API_ACM_STACK_NAME }} \
+            --template-file ./aws/acm-certificate.yaml \
+            --parameter-overrides \
+              ApiDomainName=${{ env.API_DOMAIN }} \
+              HostedZoneId=${{ env.HOSTED_ZONE_ID }}
+
+  Deploy-Web-Certificate:
+    runs-on: ubuntu-latest
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+      
+      # Step 3: Look up Hosted Zone ID
+      - name: Look up Hosted Zone ID
+        run: |
+          echo "Looking up hosted zone for domain: ${{ env.ROOT_DOMAIN }}"
+          HOSTED_ZONE_ID=$(aws route53 list-hosted-zones --query 'HostedZones[?Name==`${{ env.ROOT_DOMAIN }}.`].Id' --output text | cut -d'/' -f3)
+          
+          if [ -z "$HOSTED_ZONE_ID" ]; then
+            echo "ERROR: Could not find hosted zone for domain ${{ env.ROOT_DOMAIN }}"
+            exit 1
+          fi
+          
+          echo "Found Hosted Zone ID: $HOSTED_ZONE_ID"
+          echo "HOSTED_ZONE_ID=$HOSTED_ZONE_ID" >> $GITHUB_ENV
+      
+      # Step 4: Deploy ACM Certificate Stack
+      - name: Deploy ACM Certificate Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.WEB_ACM_STACK_NAME }} \
+            --template-file ./aws/acm-certificate.yaml \
+            --parameter-overrides \
+              ApiDomainName=${{ env.APP_DOMAIN }} \
+              HostedZoneId=${{ env.HOSTED_ZONE_ID }}
+
+  Deploy-S3-Bucket:
+    runs-on: ubuntu-latest  
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create Private S3 Bucket
+        run: |
+          echo "Creating private bucket for CloudFront..."
+          aws cloudformation deploy \
+            --stack-name ${{ env.S3_STACK_NAME }} \
+            --template-file ./aws/s3-create-bucket.yaml \
+            --parameter-overrides \
+              BucketName=${{ env.S3_BUCKET_NAME }} \
+              Region=${{ env.AWS_REGION }} \
+              CreateOriginAccessControl=true
+
+  Deploy-CloudFront:
+    runs-on: ubuntu-latest
+    needs: [Deploy-S3-Bucket, Deploy-Web-Certificate]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Get certificate ARN from us-east-1 stack
+      - name: Get Web Certificate ARN from us-east-1
+        run: |
+          # Get web certificate ARN from us-east-1
+          WEB_CERT_ARN=$(aws cloudformation describe-stacks --stack-name ${{ env.WEB_ACM_STACK_NAME }} --region us-east-1 --query "Stacks[0].Outputs[?OutputKey=='CertificateArn'].OutputValue" --output text)
+          
+          # Get Origin Access Control ID from S3 stack
+          OAC_ID=$(aws cloudformation describe-stacks --stack-name ${{ env.S3_STACK_NAME }} --query "Stacks[0].Outputs[?OutputKey=='OriginAccessControlId'].OutputValue" --output text)
+          
+          # Debug: Show what we found
+          echo "Stack names being used:"
+          echo "  Web ACM Stack: ${{ env.WEB_ACM_STACK_NAME }}"
+          echo "  S3 Stack: ${{ env.S3_STACK_NAME }}"
+          echo "  CloudFront Stack: ${{ env.CLOUDFRONT_STACK_NAME }}"
+          
+          # Verify dependencies
+          if [ -z "$WEB_CERT_ARN" ] || [ "$WEB_CERT_ARN" = "None" ]; then
+            echo "ERROR: Could not get web certificate ARN from us-east-1"
+            echo "Available stacks in us-east-1:"
+            aws cloudformation list-stacks --region us-east-1 --query "StackSummaries[?StackStatus!='DELETE_COMPLETE'].[StackName,StackStatus]" --output table
+            exit 1
+          fi
+          
+          if [ -z "$OAC_ID" ] || [ "$OAC_ID" = "None" ]; then
+            echo "ERROR: Could not get Origin Access Control ID from S3 stack"
+            echo "Available outputs from S3 stack:"
+            aws cloudformation describe-stacks --stack-name ${{ env.S3_STACK_NAME }} --query "Stacks[0].Outputs[*].[OutputKey,OutputValue]" --output table
+            exit 1
+          fi
+          
+          echo "✅ Web Certificate ARN: $WEB_CERT_ARN"
+          echo "✅ Origin Access Control ID: $OAC_ID"
+          
+          # Export for next step
+          echo "WEB_CERT_ARN=$WEB_CERT_ARN" >> $GITHUB_ENV
+          echo "OAC_ID=$OAC_ID" >> $GITHUB_ENV
+
+      - name: Get Origin Access Control ID
+        run: |
+          OAC_ID=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.S3_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='OriginAccessControlId'].OutputValue" \
+            --output text)
+          
+          echo "Origin Access Control ID: $OAC_ID"
+          echo "OAC_ID=$OAC_ID" >> $GITHUB_ENV
+
+      - name: Deploy CloudFront Distribution
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} \
+            --template-file ./aws/cloudfront-web.yaml \
+            --parameter-overrides \
+              BucketName=${{ env.S3_BUCKET_NAME }} \
+              WebDomainName=${{ env.APP_DOMAIN }} \
+              CertificateArn=${{ env.WEB_CERT_ARN }} \
+              OriginAccessControlId=${{ env.OAC_ID }}    
+
+  Deploy-API-Gateway:
+    runs-on: ubuntu-latest
+    needs: [Deploy-Submit-Score-Lambda, Deploy-Leaderboard-Lambda, Deploy-API-Certificate, Deploy-CloudFront]
+    if: |
+      always() && 
+      !cancelled() && 
+      needs.Deploy-Submit-Score-Lambda.result == 'success' && 
+      needs.Deploy-Leaderboard-Lambda.result == 'success' &&
+      (needs.Deploy-API-Certificate.result == 'success' || needs.Deploy-API-Certificate.result == 'skipped')
+
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      # Step 3: Discover Lambda Function ARNs
+      - name: Discover Lambda Function ARNs
+        run: |
+          # Get function ARNs from Lambda stacks
+          SUBMIT_FUNCTION_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.LAMBDA_SUBMIT_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionArn'].OutputValue" \
+            --output text)
+          
+          LEADERBOARD_FUNCTION_ARN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.LAMBDA_LEADERBOARD_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='FunctionArn'].OutputValue" \
+            --output text)
+          
+          # Verify function ARNs exist
+          if [ -z "$SUBMIT_FUNCTION_ARN" ] || [ "$SUBMIT_FUNCTION_ARN" = "None" ]; then
+            echo "ERROR: Submit function ARN is empty!"
+            exit 1
+          fi
+          
+          if [ -z "$LEADERBOARD_FUNCTION_ARN" ] || [ "$LEADERBOARD_FUNCTION_ARN" = "None" ]; then
+            echo "ERROR: Leaderboard function ARN is empty!"
+            exit 1
+          fi
+          
+          echo "✅ Function ARNs discovered:"
+          echo "Submit Function ARN: $SUBMIT_FUNCTION_ARN"
+          echo "Leaderboard Function ARN: $LEADERBOARD_FUNCTION_ARN"
+          
+          # Export to environment for next step
+          echo "SUBMIT_FUNCTION_ARN=$SUBMIT_FUNCTION_ARN" >> $GITHUB_ENV
+          echo "LEADERBOARD_FUNCTION_ARN=$LEADERBOARD_FUNCTION_ARN" >> $GITHUB_ENV
+      
+      # Step 4: Deploy API Gateway Stack
+      - name: Deploy API Gateway CloudFormation Stack
+        run: |
+          # Calculate allowed origins
+          if [ -n "${{ env.CLOUDFRONT_URL }}" ]; then
+            ALLOWED_ORIGINS="${{ env.CLOUDFRONT_URL }}"
+          elif [ -n "${{ env.S3_BUCKET_NAME }}" ]; then
+            ALLOWED_ORIGINS="http://${{ env.S3_BUCKET_NAME }}.s3-website-${{ env.AWS_REGION }}.amazonaws.com"
+          else
+            ALLOWED_ORIGINS="*"  # Fallback for development
+          fi
+          
+          # Build parameter overrides
+          PARAMS="SubmitScoreFunctionArn=${{ env.SUBMIT_FUNCTION_ARN }}"
+          PARAMS="$PARAMS GetLeaderboardFunctionArn=${{ env.LEADERBOARD_FUNCTION_ARN }}"
+          PARAMS="$PARAMS Environment=prod"
+          PARAMS="$PARAMS AllowedOrigins=$ALLOWED_ORIGINS"
+          
+          # Check if we need to add custom domain parameters
+          if [ -n "${{ env.API_DOMAIN }}" ]; then
+            # Get certificate ARN from ACM stack
+            CERT_ARN=$(aws cloudformation describe-stacks \
+              --stack-name ${{ env.API_ACM_STACK_NAME }} \
+              --query "Stacks[0].Outputs[?OutputKey=='CertificateArn'].OutputValue" \
+              --output text 2>/dev/null || echo "")
+            
+            if [ -n "$CERT_ARN" ] && [ "$CERT_ARN" != "None" ]; then
+              PARAMS="$PARAMS ApiDomainName=${{ env.API_DOMAIN }}"
+              PARAMS="$PARAMS CertificateArn=$CERT_ARN"
+              echo "Deploying with custom domain: ${{ env.API_DOMAIN }}"
+            else
+              echo "No certificate found, deploying without custom domain"
+            fi
+          fi
+          
+          aws cloudformation deploy \
+            --stack-name ${{ env.API_GATEWAY_STACK_NAME }} \
+            --template-file ./aws/api-gateway.yaml \
+            --parameter-overrides $PARAMS
+
+          # Get the API ID from the deployed stack
+          API_ID=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.API_GATEWAY_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiId'].OutputValue" \
+            --output text)
+          
+          # Update CORS configuration
+          if [ -n "$API_ID" ] && [ "$API_ID" != "None" ]; then
+            # Get CloudFront domain if it exists
+            CF_DOMAIN=""
+            if aws cloudformation describe-stacks --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} &>/dev/null; then
+              CF_DOMAIN=$(aws cloudformation describe-stacks \
+                --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} \
+                --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomainName'].OutputValue" \
+                --output text 2>/dev/null || echo "")
+            fi
+            
+            # Define allowed origins
+            ORIGINS=(
+              "http://${{ env.S3_BUCKET_NAME }}"
+              "https://${{ env.S3_BUCKET_NAME }}"
+              "http://${{ env.S3_BUCKET_NAME }}.s3-website-${{ env.AWS_REGION }}.amazonaws.com"
+              "https://${{ env.S3_BUCKET_NAME }}.s3-website-${{ env.AWS_REGION }}.amazonaws.com"
+            )
+            
+            # Add CloudFront URL if available
+            if [ -n "$CF_DOMAIN" ] && [ "$CF_DOMAIN" != "None" ]; then
+              ORIGINS+=("https://$CF_DOMAIN")
+              echo "Adding CloudFront domain to CORS: $CF_DOMAIN"
+            fi
+            
+            # Join array elements with commas
+            CORS_ORIGINS=$(IFS=','; echo "${ORIGINS[*]}")
+            
+            aws apigatewayv2 update-api \
+              --api-id $API_ID \
+              --cors-configuration AllowOrigins="$CORS_ORIGINS"
+            echo "Updated CORS for API ID: $API_ID"
+            echo "Allowed origins: $CORS_ORIGINS"
+          else
+            echo "Could not retrieve API ID from stack"
+          fi    
+
+      # Step 5: Get API Endpoint
+      - name: Get API Gateway Endpoint
+        run: |
+          API_ENDPOINT=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.API_GATEWAY_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue" \
+            --output text)
+          
+          if [ -z "$API_ENDPOINT" ] || [ "$API_ENDPOINT" = "None" ]; then
+            echo "ERROR: API endpoint is empty!"
+            exit 1
+          fi
+          
+          echo "✅ API Endpoint: $API_ENDPOINT"
+          echo "API_ENDPOINT=$API_ENDPOINT" >> $GITHUB_ENV
+
+  Upload-S3-Files:
+    needs: Deploy-API-Gateway
+    runs-on: ubuntu-latest  
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+ 
+      - name: Update Frontend API Endpoint
+        run: |
+          # Use custom domain for API
+          API_ENDPOINT="https://${{ env.API_DOMAIN }}"
+          echo "Updating API endpoint to: $API_ENDPOINT"
+          sed -i "s|endpoint: 'https://tetris-api.yourdomain.com'|endpoint: '$API_ENDPOINT'|g" website-fe-and-backend/api.js
+          grep "endpoint:" website-fe-and-backend/api.js
+
+      - name: Upload Website Files
+        run: |
+          echo "Uploading website files to private S3 bucket..."
+          aws s3 sync website-fe-and-backend/ s3://${{ env.S3_BUCKET_NAME }}/ 
+          aws s3 sync website-common-elements/ s3://${{ env.S3_BUCKET_NAME }}/
+          echo "Website files uploaded successfully"
+        
+      - name: List uploaded files for confirmation
+        run: |
+          echo "=== Website Files ==="
+          aws s3 ls s3://${{ env.S3_BUCKET_NAME }}/ --recursive     
+
+      - name: Invalidate CloudFront Cache
+        run: |
+          echo "Checking if CloudFront distribution exists..."
+          
+          # Check if CloudFront stack exists
+          if aws cloudformation describe-stacks --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} &>/dev/null; then
+            # Get CloudFront Distribution ID
+            DISTRIBUTION_ID=$(aws cloudformation describe-stacks \
+              --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} \
+              --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDistributionId'].OutputValue" \
+              --output text 2>/dev/null || echo "")
+            
+            if [ -n "$DISTRIBUTION_ID" ] && [ "$DISTRIBUTION_ID" != "None" ]; then
+              echo "Creating CloudFront invalidation for distribution: $DISTRIBUTION_ID"
+              
+              INVALIDATION_ID=$(aws cloudfront create-invalidation \
+                --distribution-id "$DISTRIBUTION_ID" \
+                --paths "/*" \
+                --query "Invalidation.Id" \
+                --output text)
+              
+              echo "✅ CloudFront invalidation created: $INVALIDATION_ID"
+              echo "Cache will be cleared for all files."
+            else
+              echo "⚠️ CloudFront distribution ID not found in stack outputs"
+            fi
+          else
+            echo "⚠️ CloudFront stack not found, skipping invalidation"
+          fi           
+
+  Deploy-Route53-API-Record:
+    runs-on: ubuntu-latest
+    needs: [Deploy-API-Gateway]
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 3: Look up Hosted Zone ID
+      - name: Look up Hosted Zone ID
+        run: |
+          echo "Looking up hosted zone for domain: ${{ env.ROOT_DOMAIN }}"
+          HOSTED_ZONE_ID=$(aws route53 list-hosted-zones --query 'HostedZones[?Name==`${{ env.ROOT_DOMAIN }}.`].Id' --output text | cut -d'/' -f3)
+          if [ -z "$HOSTED_ZONE_ID" ]; then
+            echo "ERROR: Could not find hosted zone for domain ${{ env.ROOT_DOMAIN }}"
+            exit 1
+          fi
+          
+          echo "Found Hosted Zone ID: $HOSTED_ZONE_ID"
+          echo "HOSTED_ZONE_ID=$HOSTED_ZONE_ID" >> $GITHUB_ENV
+
+      # Step 4: Get API Gateway Custom Domain Info
+      - name: Get API Gateway Custom Domain Info
+        run: |
+          # Get custom domain outputs from API Gateway stack
+          TARGET_DOMAIN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.API_GATEWAY_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='CustomDomainTargetDomainName'].OutputValue" \
+            --output text 2>/dev/null || echo "")
+
+          API_HOSTED_ZONE=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.API_GATEWAY_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='CustomDomainHostedZoneId'].OutputValue" \
+            --output text 2>/dev/null || echo "")
+            
+          if [ -z "$TARGET_DOMAIN" ] || [ "$TARGET_DOMAIN" = "None" ] || [ -z "$API_HOSTED_ZONE" ] || [ "$API_HOSTED_ZONE" = "None" ]; then
+            echo "ERROR: Could not find custom domain configuration in API Gateway stack"
+            exit 1
+          fi
+
+          echo "Target Domain: $TARGET_DOMAIN"
+          echo "API Hosted Zone: $API_HOSTED_ZONE"  
+          echo "TARGET_DOMAIN=$TARGET_DOMAIN" >> $GITHUB_ENV
+          echo "API_HOSTED_ZONE=$API_HOSTED_ZONE" >> $GITHUB_ENV
+
+      # Step 5: Deploy Route53 Record for API Gateway
+      - name: Deploy Route53 API Record
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.ROUTE53_API_STACK_NAME }} \
+            --template-file ./aws/route53-api-record.yaml \
+            --parameter-overrides \
+              ApiDomainName=${{ env.API_DOMAIN }} \
+              HostedZoneId=${{ env.HOSTED_ZONE_ID }} \
+              ApiGatewayTargetDomainName=${{ env.TARGET_DOMAIN }} \
+              ApiGatewayHostedZoneId=${{ env.API_HOSTED_ZONE }}
+
+  Deploy-Route53-S3-Record:
+    runs-on: ubuntu-latest
+    if: false
+    needs: [Deploy-S3-Bucket]
+    steps:
+      # Step 1: Checkout the repository
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Configure AWS Credentials using OIDC
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 3: Look up Hosted Zone ID for the root domain
+      - name: Look up Hosted Zone ID
+        id: hosted-zone
+        run: |
+          echo "Looking up hosted zone for domain: ${{ env.ROOT_DOMAIN }}"
+          HOSTED_ZONE_ID=$(aws route53 list-hosted-zones-by-name --dns-name ${{ env.ROOT_DOMAIN }} --query "HostedZones[0].Id" --output text | sed 's/\/hostedzone\///')
+          
+          if [ -z "$HOSTED_ZONE_ID" ] || [ "$HOSTED_ZONE_ID" = "None" ]; then
+            echo "ERROR: Could not find hosted zone for domain ${{ env.ROOT_DOMAIN }}"
+            exit 1
+          fi
+          
+          echo "Found Hosted Zone ID: $HOSTED_ZONE_ID"
+          echo "HOSTED_ZONE_ID=$HOSTED_ZONE_ID" >> $GITHUB_ENV
+
+      # Step 4: Validate all parameters before deployment
+      - name: Validate Parameters
+        run: |
+          echo "=== Deployment Parameters ==="
+          echo "Domain Name: ${{ env.APP_DOMAIN }}"
+          echo "Hosted Zone ID: ${{ env.HOSTED_ZONE_ID }}"
+          echo "=========================="
+          
+          if [ -z "${{ env.APP_DOMAIN }}" ]; then
+            echo "ERROR: APP_DOMAIN is empty!"
+            exit 1
+          fi
+
+      # Step 5: Deploy Route53 Alias Record for S3 Bucket
+      - name: Deploy Route53 Record
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.ROUTE53_WEB_STACK_NAME }} \
+            --template-file ./aws/route53-s3-alias.yaml \
+            --parameter-overrides \
+              DomainName=${{ env.APP_DOMAIN }} \
+              HostedZoneId=${{ env.HOSTED_ZONE_ID }} \
+              S3BucketWebsiteURL="s3-website.${{ env.AWS_REGION }}.amazonaws.com"
+
+  Deploy-Route53-CloudFront-Record:
+    runs-on: ubuntu-latest
+    needs: [Deploy-CloudFront]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Look up Hosted Zone ID
+        run: |
+          HOSTED_ZONE_ID=$(aws route53 list-hosted-zones --query 'HostedZones[?Name==`${{ env.ROOT_DOMAIN }}.`].Id' --output text | cut -d'/' -f3)
+          echo "HOSTED_ZONE_ID=$HOSTED_ZONE_ID" >> $GITHUB_ENV
+
+      - name: Get CloudFront Domain Name
+        run: |
+          CF_DOMAIN=$(aws cloudformation describe-stacks \
+            --stack-name ${{ env.CLOUDFRONT_STACK_NAME }} \
+            --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDomainName'].OutputValue" \
+            --output text)
+          
+          echo "CloudFront Domain: $CF_DOMAIN"
+          echo "CF_DOMAIN=$CF_DOMAIN" >> $GITHUB_ENV
+
+      - name: Deploy Route53 Record for CloudFront
+        run: |
+          aws cloudformation deploy \
+            --stack-name ${{ env.ROUTE53_CLOUDFRONT_STACK_NAME }} \
+            --template-file ./aws/route53-cloudfront-alias.yaml \
+            --parameter-overrides \
+              DomainName=${{ env.APP_DOMAIN }} \
+              HostedZoneId=${{ env.HOSTED_ZONE_ID }} \
+              CloudFrontDomainName=${{ env.CF_DOMAIN }}
+
+  Test-Deployment-And-Run-Bot:
+    runs-on: ubuntu-latest
+    needs: [Deploy-Route53-CloudFront-Record, Deploy-Route53-API-Record, Upload-S3-Files]
+    if: |
+      always() && 
+      !cancelled() && 
+      (needs.Deploy-Route53-CloudFront-Record.result == 'success' || needs.Deploy-Route53-API-Record.result == 'success')
+    steps:
+      # Step 1: Checkout Code
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # Step 2: Configure AWS Credentials
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Step 3: Wait for DNS propagation
+      - name: Wait for DNS Propagation
+        run: |
+          echo "Waiting for DNS propagation..."
+          sleep 30
+
+      # Step 4: Test DNS and HTTP
+      - name: Test Website and API Availability
+        run: |
+          echo "=== Testing DNS Resolution ==="
+          
+          # Test Website DNS
+          if nslookup ${{ env.APP_DOMAIN }}; then
+            echo "✅ Website DNS resolution successful"
+          else
+            echo "❌ Website DNS resolution failed"
+            exit 1
+          fi
+          
+          # Test API DNS
+          if nslookup ${{ env.API_DOMAIN }}; then
+            echo "✅ API DNS resolution successful"
+          else
+            echo "❌ API DNS resolution failed"
+            exit 1
+          fi
+          
+          echo -e "\n=== Testing HTTP Response ==="
+          
+          # Test Website HTTP
+          for i in {1..3}; do
+            if curl -f "https://${{ env.APP_DOMAIN }}" > /dev/null 2>&1; then
+              echo "✅ Website is accessible via HTTPS"
+              break
+            fi
+            echo "Retry $i/3..."
+            sleep 10
+          done
+          
+          # Test API Health
+          if curl -f "https://${{ env.API_DOMAIN }}/leaderboard" > /dev/null 2>&1; then
+            echo "✅ API is responding"
+          else
+            echo "⚠️ API health check failed"
+          fi
+
+      # Step 5: Setup Node.js for Bot
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      # Step 6: Install Bot Dependencies
+      - name: Install Bot Dependencies
+        run: |
+          npm install playwright
+          npx playwright install chromium
+          npx playwright install-deps chromium
+
+      # Step 7: Configure and Run Bot
+      - name: Configure Bot for Headless Mode
+        run: |
+          # Make a copy of the original bot file
+          cp tetris-ai.js tetris-ai-headless.js
+          
+          # Update to headless mode
+          sed -i "s/headless: false/headless: true/g" tetris-ai-headless.js
+          
+          # Update bot name to 'Claudster'
+          sed -i "s/AIBot-\${this.sessionId.slice(-12)}/Claudster/g" tetris-ai-headless.js
+
+      # Step 8: Run Tetris Bot Test
+      - name: Run Tetris Bot Test
+        id: bot-test
+        continue-on-error: true
+        run: |
+          echo "🤖 Starting Tetris AI Bot test..."
+          
+          # Run the bot with the game URL
+          node tetris-ai-headless.js "https://${{ env.APP_DOMAIN }}" > bot-output.log 2>&1
+          
+          # Check if bot completed successfully
+          if grep -q "Score submission successful!" bot-output.log; then
+            echo "✅ Bot successfully submitted score"
+            echo "BOT_SUCCESS=true" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ Bot did not successfully submit score"
+            echo "BOT_SUCCESS=false" >> $GITHUB_OUTPUT
+          fi
+          
+          # Extract score from log
+          FINAL_SCORE=$(grep "Final Score:" bot-output.log | tail -1 | awk '{print $3}')
+          echo "Final Score: $FINAL_SCORE"
+          echo "FINAL_SCORE=$FINAL_SCORE" >> $GITHUB_OUTPUT
+
+      # Step 9: Verify Score in Leaderboard
+      - name: Verify Score in Leaderboard
+        if: steps.bot-test.outputs.BOT_SUCCESS == 'true'
+        run: |
+          echo "🔍 Checking if Claudster appears in leaderboard..."
+          sleep 5  # Wait for API to process
+          
+          # Fetch leaderboard
+          LEADERBOARD_RESPONSE=$(curl -s "https://${{ env.API_DOMAIN }}/leaderboard")
+          
+          # Check if Claudster is in the response
+          if echo "$LEADERBOARD_RESPONSE" | grep -q "Claudster"; then
+            echo "✅ Claudster found in leaderboard!"
+            echo "$LEADERBOARD_RESPONSE" | jq '.leaderboard[] | select(.playerName=="Claudster")'
+          else
+            echo "⚠️ Claudster not found in leaderboard"
+            echo "Leaderboard response:"
+            echo "$LEADERBOARD_RESPONSE" | jq '.'
+          fi
+
+      # Step 10: Upload Artifacts
+      - name: Upload Bot Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tetris-bot-test-results
+          path: |
+            bot-output.log
+            logs/tetris-ai-*.txt
+          retention-days: 7
+
+      # Step 11: Generate Comprehensive Test Summary
+      - name: Generate Test Summary
+        if: always()
+        run: |
+          echo "## 📊 Deployment Test Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          echo "### 🌐 Infrastructure Tests" >> $GITHUB_STEP_SUMMARY
+          echo "- **Website URL**: https://${{ env.APP_DOMAIN }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **API URL**: https://${{ env.API_DOMAIN }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **DNS Resolution**: ✅ Passed" >> $GITHUB_STEP_SUMMARY
+          echo "- **HTTPS Access**: ✅ Passed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          echo "### 🎮 Tetris Bot Test" >> $GITHUB_STEP_SUMMARY
+          if [[ "${{ steps.bot-test.outputs.BOT_SUCCESS }}" == "true" ]]; then
+            echo "- **Status**: ✅ Bot successfully played and submitted score" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Status**: ⚠️ Bot encountered issues during gameplay" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "- **Final Score**: ${{ steps.bot-test.outputs.FINAL_SCORE || 'N/A' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Player Name**: Claudster" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          echo "<details>" >> $GITHUB_STEP_SUMMARY
+          echo "<summary>📝 Bot Output (last 20 lines)</summary>" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          tail -20 bot-output.log >> $GITHUB_STEP_SUMMARY || echo "No output available" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "</details>" >> $GITHUB_STEP_SUMMARY

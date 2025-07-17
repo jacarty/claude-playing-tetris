@@ -1,0 +1,96 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris Game - DynamoDB Tables for Scores and Leaderboard'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+  
+  Owner:
+    Type: String
+    Default: james
+    Description: Resource Owner name
+
+Resources:
+  ScoresTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'TetrisScores-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: scoreId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: scoreId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Application
+          Value: TetrisGame
+        - Key: Purpose
+          Value: ScoreHistory
+  
+  LeaderboardTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub 'TetrisLeaderboard-${Environment}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: N
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: false
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Application
+          Value: TetrisGame
+        - Key: Purpose
+          Value: GlobalLeaderboard
+
+Outputs:
+  ScoresTableName:
+    Description: Name of the DynamoDB Scores table
+    Value: !Ref ScoresTable
+    Export:
+      Name: !Sub '${AWS::StackName}-ScoresTable'
+  
+  ScoresTableArn:
+    Description: ARN of the DynamoDB Scores table
+    Value: !GetAtt ScoresTable.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-ScoresTableArn'
+  
+  LeaderboardTableName:
+    Description: Name of the DynamoDB Leaderboard table
+    Value: !Ref LeaderboardTable
+    Export:
+      Name: !Sub '${AWS::StackName}-LeaderboardTable'
+  
+  LeaderboardTableArn:
+    Description: ARN of the DynamoDB Leaderboard table
+    Value: !GetAtt LeaderboardTable.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-LeaderboardTableArn'

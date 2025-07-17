@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris API - Route53 A Record for Custom Domain'
+
+Parameters:
+  ApiDomainName:
+    Type: String
+    Description: 'The API domain name (e.g., api.example.com)'
+    
+  HostedZoneId:
+    Type: String
+    Description: 'The Route53 Hosted Zone ID'
+    
+  ApiGatewayTargetDomainName:
+    Type: String
+    Description: 'The API Gateway regional domain name'
+    
+  ApiGatewayHostedZoneId:
+    Type: String
+    Description: 'The API Gateway regional hosted zone ID'
+    
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+
+Resources:
+  ApiDnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref ApiDomainName
+      Type: A
+      AliasTarget:
+        DNSName: !Ref ApiGatewayTargetDomainName
+        HostedZoneId: !Ref ApiGatewayHostedZoneId
+        EvaluateTargetHealth: false
+
+Outputs:
+  RecordName:
+    Description: 'DNS record name'
+    Value: !Ref ApiDnsRecord
+    
+  ApiUrl:
+    Description: 'Full API URL'
+    Value: !Sub 'https://${ApiDomainName}'

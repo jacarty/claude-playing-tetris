@@ -1,0 +1,33 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Route53 Alias Record for S3 Bucket'
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: 'The domain name (e.g., www.example.com)'
+  HostedZoneId:
+    Type: String
+    Description: 'The Route53 Hosted Zone ID for the root domain'
+  S3BucketWebsiteURL:
+    Type: String
+    Description: 'The website endpoint URL of the S3 bucket'
+  S3HostedZoneId:
+    Type: String
+    Default: Z3GKZC51ZF0DB4 # eu-west-2
+    Description: 'The Hosted Zone ID for the S3 website endpoint of the bucket''s region'
+
+Resources:
+  S3AliasRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !Ref S3BucketWebsiteURL
+        HostedZoneId: !Ref S3HostedZoneId
+
+Outputs:
+  RecordName:
+    Description: 'DNS record name'
+    Value: !Ref S3AliasRecord

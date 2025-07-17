@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris Game - API Gateway HTTP API'
+
+Parameters:
+  SubmitScoreFunctionArn:
+    Type: String
+    Description: ARN of the Submit Score Lambda function
+  
+  GetLeaderboardFunctionArn:
+    Type: String
+    Description: ARN of the Get Leaderboard Lambda function
+  
+  Environment:
+    Type: String
+    Default: prod
+    Description: Environment name
+  
+  AllowedOrigins:
+    Type: String
+    Default: '*'
+    Description: CORS allowed origins
+  
+  ApiDomainName:
+    Type: String
+    Default: ''
+    Description: Custom domain name for the API (optional)
+  
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: ACM certificate ARN for custom domain (required if ApiDomainName is set)
+
+Conditions:
+  HasCustomDomain: !Not [!Equals [!Ref ApiDomainName, '']]
+
+Resources:
+  # HTTP API
+  TetrisApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub 'tetris-api-${Environment}'
+      Description: Tetris Game API for score submission and leaderboard
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigins
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - X-Amz-Date
+          - Authorization
+          - X-Api-Key
+          - X-Amz-Security-Token
+        MaxAge: 300
+      Tags:
+        Environment: !Ref Environment
+        Application: TetrisGame
+  
+  # Lambda Permissions for API Gateway
+  SubmitScoreApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SubmitScoreFunctionArn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TetrisApi}/*/*/*'
+  
+  GetLeaderboardApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetLeaderboardFunctionArn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${TetrisApi}/*/*/*'
+  
+  # API Gateway Integrations
+  SubmitScoreIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TetrisApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      PayloadFormatVersion: '2.0'
+      IntegrationUri: !Ref SubmitScoreFunctionArn
+      TimeoutInMillis: 30000
+  
+  GetLeaderboardIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref TetrisApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      PayloadFormatVersion: '2.0'
+      IntegrationUri: !Ref GetLeaderboardFunctionArn
+      TimeoutInMillis: 30000
+  
+  # API Gateway Routes
+  SubmitScoreRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TetrisApi
+      RouteKey: 'POST /scores'
+      Target: !Sub 'integrations/${SubmitScoreIntegration}'
+      AuthorizationType: NONE
+  
+  GetLeaderboardRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref TetrisApi
+      RouteKey: 'GET /leaderboard'
+      Target: !Sub 'integrations/${GetLeaderboardIntegration}'
+      AuthorizationType: NONE
+  
+  # API Gateway Stage
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref TetrisApi
+      StageName: !Ref Environment
+      AutoDeploy: true
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiLogGroup.Arn
+        Format: '$context.requestId - $context.requestTime - $context.httpMethod - $context.path - $context.status - $context.error.message'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      Tags:
+        Environment: !Ref Environment
+        Application: TetrisGame
+  
+  # CloudWatch Log Group for API Gateway
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/tetris-${Environment}'
+      RetentionInDays: 7
+  
+  # Custom Domain (conditional)
+  ApiCustomDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Condition: HasCustomDomain
+    Properties:
+      DomainName: !Ref ApiDomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref CertificateArn
+          SecurityPolicy: TLS_1_2
+      Tags:
+        Environment: !Ref Environment
+        Application: TetrisGame
+  
+  # API Mapping for Custom Domain
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Condition: HasCustomDomain
+    Properties:
+      ApiId: !Ref TetrisApi
+      DomainName: !Ref ApiCustomDomain
+      Stage: !Ref ApiStage
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${TetrisApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiEndpoint'
+  
+  ApiId:
+    Description: API Gateway ID
+    Value: !Ref TetrisApi
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiId'
+  
+  ApiDomainName:
+    Description: API Gateway domain name
+    Value: !Sub '${TetrisApi}.execute-api.${AWS::Region}.amazonaws.com'
+    Export:
+      Name: !Sub '${AWS::StackName}-ApiDomainName'
+  
+  CustomDomainName:
+    Description: Custom domain name (if configured)
+    Value: !If [HasCustomDomain, !Ref ApiDomainName, 'Not configured']
+    Export:
+      Name: !Sub '${AWS::StackName}-CustomDomainName'
+  
+  CustomDomainEndpoint:
+    Description: Custom domain endpoint URL
+    Value: !If [HasCustomDomain, !Sub 'https://${ApiDomainName}', 'Not configured']
+    Export:
+      Name: !Sub '${AWS::StackName}-CustomDomainEndpoint'
+  
+  CustomDomainHostedZoneId:
+    Condition: HasCustomDomain
+    Description: Hosted zone ID for the custom domain
+    Value: !GetAtt ApiCustomDomain.RegionalHostedZoneId
+    Export:
+      Name: !Sub '${AWS::StackName}-CustomDomainHostedZoneId'
+  
+  CustomDomainTargetDomainName:
+    Condition: HasCustomDomain
+    Description: Target domain name for Route53 alias
+    Value: !GetAtt ApiCustomDomain.RegionalDomainName
+    Export:
+      Name: !Sub '${AWS::StackName}-CustomDomainTargetDomainName'

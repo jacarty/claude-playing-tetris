@@ -1,0 +1,174 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Tetris Game - Get Leaderboard Lambda Function'
+
+Parameters:
+  FunctionName:
+    Type: String
+    Description: Name of the Lambda function
+  
+  LambdaRoleArn:
+    Type: String
+    Description: ARN of the Lambda execution role
+  
+  LeaderboardTable:
+    Type: String
+    Description: Name of the DynamoDB Leaderboard table
+  
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+  
+  Owner:
+    Type: String
+    Default: james
+    Description: Resource Owner name
+
+Resources:
+  GetLeaderboardFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !Ref LambdaRoleArn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          LEADERBOARD_TABLE: !Ref LeaderboardTable
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          // Use AWS SDK v3 modules (included in Node.js 20.x runtime)
+          const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+          const { DynamoDBDocumentClient, QueryCommand } = require('@aws-sdk/lib-dynamodb');
+
+          // Create DynamoDB client
+          const client = new DynamoDBClient({});
+          const dynamodb = DynamoDBDocumentClient.from(client);
+
+          // Environment variables
+          const LEADERBOARD_TABLE = process.env.LEADERBOARD_TABLE || 'TetrisLeaderboard';
+
+          // CORS headers
+          const corsHeaders = {
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Headers': 'Content-Type',
+              'Access-Control-Allow-Methods': 'OPTIONS,GET'
+          };
+
+          exports.handler = async (event) => {
+              console.log('Event received:', JSON.stringify(event, null, 2));
+              console.log('Table name:', LEADERBOARD_TABLE);
+              
+              // Handle preflight requests
+              if (event.httpMethod === 'OPTIONS') {
+                  return {
+                      statusCode: 200,
+                      headers: corsHeaders,
+                      body: ''
+                  };
+              }
+              
+              try {
+                  // Query leaderboard - get top 10 scores
+                  const command = new QueryCommand({
+                      TableName: LEADERBOARD_TABLE,
+                      KeyConditionExpression: 'pk = :pk',
+                      ExpressionAttributeValues: {
+                          ':pk': 'GLOBAL_LEADERBOARD'
+                      },
+                      ScanIndexForward: false, // Sort descending by score
+                      Limit: 10
+                  });
+                  
+                  const response = await dynamodb.send(command);
+                  
+                  console.log(`Found ${response.Items?.length || 0} leaderboard entries`);
+                  
+                  // Format response - add rank and remove DynamoDB keys
+                  const leaderboard = (response.Items || []).map((item, index) => ({
+                      rank: index + 1,
+                      playerName: item.playerName,
+                      score: item.score,
+                      level: item.level,
+                      lines: item.lines,
+                      timestamp: item.timestamp,
+                      scoreId: item.scoreId
+                  }));
+                  
+                  // Get last updated time (most recent score)
+                  const lastUpdated = leaderboard.length > 0 ? 
+                      Math.max(...leaderboard.map(entry => new Date(entry.timestamp).getTime())) :
+                      null;
+                  
+                  return {
+                      statusCode: 200,
+                      headers: {
+                          ...corsHeaders,
+                          'Content-Type': 'application/json',
+                          'Cache-Control': 'max-age=30' // Cache for 30 seconds
+                      },
+                      body: JSON.stringify({
+                          success: true,
+                          leaderboard,
+                          lastUpdated: lastUpdated ? new Date(lastUpdated).toISOString() : null,
+                          count: leaderboard.length
+                      })
+                  };
+                  
+              } catch (error) {
+                  console.error('Error retrieving leaderboard:', error);
+                  
+                  return {
+                      statusCode: 500,
+                      headers: {
+                          ...corsHeaders,
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({
+                          success: false,
+                          error: 'Failed to retrieve leaderboard',
+                          message: error.message,
+                          debug: {
+                              table: LEADERBOARD_TABLE,
+                              errorType: error.constructor.name
+                          }
+                      })
+                  };
+              }
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Owner
+          Value: !Ref Owner
+        - Key: Application
+          Value: TetrisGame
+        - Key: Function
+          Value: GetLeaderboard
+  
+  # CloudWatch Log Group
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${FunctionName}'
+      RetentionInDays: 7
+
+Outputs:
+  FunctionArn:
+    Description: ARN of the Get Leaderboard Lambda function
+    Value: !GetAtt GetLeaderboardFunction.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionArn'
+  
+  FunctionName:
+    Description: Name of the Get Leaderboard Lambda function
+    Value: !Ref GetLeaderboardFunction
+    Export:
+      Name: !Sub '${AWS::StackName}-FunctionName'

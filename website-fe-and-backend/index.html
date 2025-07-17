@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tetris - Modern Blue & Pink</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="game-container">
+        <!-- Main game area -->
+        <div class="game-wrapper">
+            <canvas id="tetris-canvas" width="520" height="600"></canvas>
+            
+            <!-- Game credit -->
+            <div class="game-credit">
+                Credit for the Tetris game goes to 
+                <a href="https://github.com/llop/classic-tetris-js" target="_blank" rel="noopener noreferrer">Albert Lobo</a>.
+            </div>
+            
+            <!-- Game over overlay -->
+            <div id="game-over-overlay" class="game-over-overlay hidden">
+                <div class="game-over-content">
+                    <h2>Game Over!</h2>
+                    <p class="final-score">Score: <span id="final-score">0</span></p>
+                    <button id="save-score-btn" class="btn btn-primary">Save to Leaderboard</button>
+                    <button id="play-again-btn" class="btn btn-secondary">Play Again</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Right sidebar -->
+        <div class="sidebar">
+            <!-- Leaderboard at the top -->
+            <div class="leaderboard-section">
+                <h2>Leaderboard</h2>
+                <div class="leaderboard-content">
+                    <table class="leaderboard-table">
+                        <thead>
+                            <tr>
+                                <th>Rank</th>
+                                <th>Name</th>
+                                <th>Score</th>
+                                <th>Lines</th>
+                            </tr>
+                        </thead>
+                        <tbody id="leaderboard-body">
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            
+            <!-- Game info panels in a row -->
+            <div class="game-stats">
+                <div class="info-panel">
+                    <h3>Score</h3>
+                    <div class="value" id="score-display">0</div>
+                </div>
+                
+                <div class="info-panel">
+                    <h3>Lines</h3>
+                    <div class="value" id="lines-display">0</div>
+                </div>
+                
+                <div class="info-panel">
+                    <h3>Level</h3>
+                    <div class="value" id="level-display">5</div>
+                </div>
+            </div>
+
+            <!-- Controls -->
+            <div class="controls-panel">
+                <div class="controls-left">
+                    <div class="level-selector">
+                        <label for="level-input">Start Level:</label>
+                        <input type="number" id="level-input" min="0" max="19" value="5">
+                    </div>
+                    <button id="start-stop-btn" class="btn btn-primary btn-full">Start Game</button>
+                </div>
+                <div class="controls-right">
+                    <button id="quit-btn" class="btn btn-secondary btn-full">Quit</button>
+                </div>
+            </div>
+
+            <!-- Instructions -->
+            <div class="instructions-panel">
+                <h3>How to Play</h3>
+                <div class="key-bindings">
+                    <div class="key-row"><span class="key">←/→</span> Move</div>
+                    <div class="key-row"><span class="key">↓</span> Soft Drop</div>
+                    <div class="key-row"><span class="key">↑</span> Rotate</div>
+                    <div class="key-row"><span class="key">Space</span> Hard Drop</div>
+                    <div class="key-row"><span class="key">P</span> Pause</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Score entry modal -->
+    <div id="score-modal" class="modal hidden">
+        <div class="modal-content">
+            <h2>Save Your Score</h2>
+            <form id="score-form">
+                <div class="form-group">
+                    <label for="player-name">Enter your name:</label>
+                    <input type="text" id="player-name" maxlength="20" required>
+                </div>
+                <div class="score-summary">
+                    <p>Score: <span id="modal-score">0</span></p>
+                    <p>Level: <span id="modal-level">0</span></p>
+                    <p>Lines: <span id="modal-lines">0</span></p>
+                </div>
+                <div class="modal-buttons">
+                    <button type="submit" class="btn btn-primary">Save</button>
+                    <button type="button" id="cancel-score" class="btn btn-secondary">Cancel</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Scripts -->
+    <script src="classic-tetris.js"></script>
+    <script src="api.js"></script>
+    <script src="game.js"></script>
+<!-- Toast container -->
+    <div id="toast-container" class="toast-container"></div>
+</body>
+</html>
