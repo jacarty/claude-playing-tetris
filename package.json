@@ -19,7 +19,7 @@
   },
   "homepage": "https://github.com/jacarty/claude-playing-tetris#readme",
   "dependencies": {
-    "@playwright/test": "^1.53.2",
-    "playwright": "^1.53.2"
+    "@playwright/test": "^1.56.1",
+    "playwright": "^1.56.1"
   }
 }
